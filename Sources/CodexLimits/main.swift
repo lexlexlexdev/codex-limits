@@ -69,7 +69,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         update()
         if uiSmokeTest { runPopoverSmokeTest(); return }
         monitor.start()
-        if settings.codexPath.isEmpty && !settings.commandCode.enabled && !settings.claudeCode.enabled { showSettings() }
+        if CommandLine.arguments.contains("--show-settings") || settings.displayIDs.isEmpty ||
+            (settings.codexEnabled && settings.codexPath.isEmpty) { showSettings() }
         if CommandLine.arguments.contains("--show-popover") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.togglePopover() }
         }
@@ -114,23 +115,23 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
     private func installDismissalMonitors() {
         removeDismissalMonitors()
+        // AppKit delivers both monitors on the main thread. Let the closures inherit
+        // this method's isolation without rechecking the Swift executor inside sendEvent.
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, !self.isInsidePopoverOrStatusItem(NSEvent.mouseLocation) else { return }
-                self.popover?.close()
-            }
+            guard let self, !self.isInsidePopoverOrStatusItem(NSEvent.mouseLocation) else { return }
+            self.popover?.close()
         }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
-            var consume = false
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if event.type == .keyDown {
-                    if event.keyCode == 53 { self.popover?.close(); consume = true }
-                } else if !self.isInsidePopoverOrStatusItem(NSEvent.mouseLocation) {
-                    self.popover.close()
+            guard let self else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    self.popover?.close()
+                    return nil
                 }
+            } else if !self.isInsidePopoverOrStatusItem(NSEvent.mouseLocation) {
+                self.popover?.close()
             }
-            return consume ? nil : event
+            return event
         }
     }
     private func isInsidePopoverOrStatusItem(_ point: NSPoint) -> Bool {
@@ -215,7 +216,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                         showSettings()
                         guard let window = settingsController?.window, window.isVisible,
                               let content = window.contentView,
-                              let add = findViews(in: content).compactMap({ $0 as? NSButton }).first(where: { $0.title == "+ Add Account" }) else {
+                              let add = findViews(in: content).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Add Account" }) else {
                             fputs("UI smoke: Settings/Add Account is not visible\n", stderr); exit(1)
                         }
                         writeSnapshot(content, flag: "--ui-settings-snapshot")
@@ -223,45 +224,38 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                             fputs("UI smoke: Settings document is missing\n", stderr); exit(1)
                         }
                         writeSnapshot(settingsDocument, flag: "--ui-settings-document-snapshot")
-                        let documentViews = findViews(in: settingsDocument)
-                        guard let settingsPreview = documentViews.compactMap({ $0 as? MenuBarPreviewView }).first else {
-                            fputs("UI smoke: Settings menu bar preview is missing\n", stderr); exit(1)
+                        guard let tabs = findViews(in: content).compactMap({ $0 as? NSSegmentedControl }).first,
+                              tabs.segmentCount == 3,
+                              findViews(in: content).contains(where: { $0 is NSSwitch && $0.identifier?.rawValue == "claude" }) else {
+                            fputs("UI smoke: provider controls missing\n", stderr); exit(1)
                         }
-                        let buttons = documentViews.compactMap { $0 as? NSButton }
-                        let checkboxes = Set(buttons.map(\.title))
-                        guard buttons.contains(where: { $0.title == "Monitor Claude Code" }) else {
-                            fputs("UI smoke: Claude Code settings section is missing\n", stderr); exit(1)
+                        tabs.selectedSegment = 1
+                        tabs.sendAction(tabs.action, to: tabs.target)
+                        let views = findViews(in: content)
+                        guard let settingsPreview = views.compactMap({ $0 as? MenuBarPreviewView }).first,
+                              let labels = views.compactMap({ $0 as? NSSwitch }).first(where: { $0.identifier?.rawValue == "labels" }),
+                              views.compactMap({ $0 as? NSSegmentedControl }).count == monitor.settings.displayIDs.count + 1 else {
+                            fputs("UI smoke: menu bar controls missing\n", stderr); exit(1)
                         }
-                        guard checkboxes.contains("Show ◈ icon"), checkboxes.contains("Show provider labels"),
-                              checkboxes.contains("Include Claude Code"), checkboxes.contains("Include Command Code") else {
-                            fputs("UI smoke: menu bar visibility checkboxes are missing\n", stderr); exit(1)
+                        labels.state = .off
+                        labels.sendAction(labels.action, to: labels.target)
+                        guard let updatedPreview = findViews(in: content).compactMap({ $0 as? MenuBarPreviewView }).first,
+                              updatedPreview.title != settingsPreview.title else {
+                            fputs("UI smoke: preview failed to update\n", stderr); exit(1)
                         }
-                        guard documentViews.compactMap({ $0 as? NSPopUpButton }).count >= 4 else {
-                            fputs("UI smoke: menu bar window/account pickers are missing\n", stderr); exit(1)
+                        guard let show = findViews(in: content).compactMap({ $0 as? NSSwitch }).first(where: { $0.identifier?.rawValue == "labels" }) else { exit(1) }
+                        show.state = .on
+                        show.sendAction(show.action, to: show.target)
+                        guard let label = findViews(in: content).compactMap({ $0 as? NSTextField }).first(where: { $0.identifier?.rawValue == "label-command" }) else { exit(1) }
+                        label.stringValue = "renamed"
+                        settingsController?.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: label))
+                        guard findViews(in: content).compactMap({ $0 as? MenuBarPreviewView }).first?.title.contains("renamed:") == true else {
+                            fputs("UI smoke: renamed label missing\n", stderr); exit(1)
                         }
-                        let beforeLabels = settingsPreview.title
-                        print("UI smoke menu bar preview: \(beforeLabels)")
-                        if let labels = buttons.first(where: { $0.title == "Show provider labels" }) {
-                            // performClick flips a switch button's state and sends its action.
-                            labels.performClick(nil)
-                        }
-                        guard let updatedPreview = findViews(in: settingsDocument).compactMap({ $0 as? MenuBarPreviewView }).first,
-                              updatedPreview.title != beforeLabels else {
-                            fputs("UI smoke: menu bar preview did not update when labels were toggled\n", stderr); exit(1)
-                        }
-                        guard let commandLabelField = documentViews.compactMap({ $0 as? NSTextField })
-                                  .first(where: { $0.identifier?.rawValue == "menu-bar-label-command-code" }) else {
-                            fputs("UI smoke: Command Code menu bar label field is missing\n", stderr); exit(1)
-                        }
-                        // Turn labels back on so the renamed provider is actually visible.
-                        buttons.first(where: { $0.title == "Show provider labels" })?.performClick(nil)
-                        commandLabelField.stringValue = "renamed"
-                        commandLabelField.sendAction(commandLabelField.action, to: commandLabelField.target)
-                        guard let renamedPreview = findViews(in: settingsDocument).compactMap({ $0 as? MenuBarPreviewView }).first,
-                              renamedPreview.title.contains("renamed:") else {
-                            fputs("UI smoke: renaming a provider did not update the preview: \(findViews(in: settingsDocument).compactMap({ $0 as? MenuBarPreviewView }).first?.title ?? "none")\n", stderr); exit(1)
-                        }
-                        add.performClick(nil)
+                        tabs.selectedSegment = 0
+                        tabs.sendAction(tabs.action, to: tabs.target)
+                        guard let currentAdd = findViews(in: content).compactMap({ $0 as? NSButton }).first(where: { $0.title == add.title }) else { exit(1) }
+                        currentAdd.performClick(nil)
                         let loginButtons = findViews(in: content).compactMap { $0 as? NSButton }.filter { $0.title == "Sign in…" }
                         guard loginButtons.count == monitor.settings.accounts.count + 1, loginButtons.last?.isEnabled == false else {
                             fputs("UI smoke: added account draft is missing or can sign in before save\n", stderr); exit(1)
@@ -353,11 +347,9 @@ if CommandLine.arguments.contains("--claude-probe") {
         exit(error is ClientFailure && (error as? ClientFailure)?.isTransient == true ? 2 : 1)
     }
 } else {
-    MainActor.assumeIsolated {
-        let application = NSApplication.shared
-        let delegate = ApplicationDelegate()
-        application.delegate = delegate
-        application.run()
-        withExtendedLifetime(delegate) {}
-    }
+    let application = NSApplication.shared
+    let delegate = MainActor.assumeIsolated { ApplicationDelegate() }
+    application.delegate = delegate
+    application.run()
+    withExtendedLifetime(delegate) {}
 }

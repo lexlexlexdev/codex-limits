@@ -29,6 +29,21 @@ final class UsageMonitor {
     var states: [String: State]
     var commandCode = CommandCodeState()
     var claudeCode = ClaudeCodeState()
+    var antigravity: AntigravitySnapshot?
+    var antigravityError: String?
+    private var lastAntigravityAttempt: Date?
+    private var antigravityFailures = 0
+    private var nextAntigravityAttempt: Date {
+        lastAntigravityAttempt?.addingTimeInterval(AntigravityClient.pollDelay(interval: interval, failures: antigravityFailures)) ?? .distantPast
+    }
+    var antigravityMenuState: ProviderMenuBarState {
+        let buckets = antigravity?.gemini?.buckets
+        return ProviderMenuBarState(
+            fiveHour: buckets?.first { $0.window == "5h" }?.remaining,
+            weekly: buckets?.first { $0.window == "weekly" }?.remaining,
+            failed: antigravityError != nil
+        )
+    }
     var onChange: (() -> Void)?
     private let worker = DispatchQueue(label: "CodexLimits.rpc", qos: .utility)
     private let network = NWPathMonitor()
@@ -42,7 +57,7 @@ final class UsageMonitor {
 
     init(settings: Settings, store: SettingsStore, backgroundEvents: Bool = true) {
         self.settings = settings; self.store = store
-        states = Dictionary(uniqueKeysWithValues: settings.accounts.map { ($0.slot, State()) })
+        states = Dictionary(uniqueKeysWithValues: settings.monitoredAccounts.map { ($0.slot, State()) })
         guard backgroundEvents else { return }
         network.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
@@ -73,8 +88,8 @@ final class UsageMonitor {
     var commandCodeConnected: Bool { commandCode.snapshot != nil && commandCode.error == nil }
     var claudeCodeConnected: Bool { claudeCode.snapshot != nil && claudeCode.error == nil }
     // Single source of truth for the menu bar title, used by the status item and both previews.
-    func menuBarTitle() -> MenuBarTitle {
-        let codex = settings.accounts.map { account -> CodexMenuBarState in
+    func menuBarTitle(preview: MenuBarPreferences? = nil) -> MenuBarTitle {
+        let codex = settings.monitoredAccounts.map { account -> CodexMenuBarState in
             let state = states[account.slot]!
             let usage = state.snapshot?.usage.codex
             return CodexMenuBarState(slot: account.slot, state: ProviderMenuBarState(
@@ -102,9 +117,9 @@ final class UsageMonitor {
                 failed: state.error != nil
             )
         }
-        let preferences = settings.menuBar
+        let preferences = preview ?? settings.menuBar
         return MenuBarText.compose(
-            MenuBarText.entries(codex: codex, commandCode: commandCodeState, claude: claudeState, preferences: preferences),
+            MenuBarText.entries(codex: codex, commandCode: commandCodeState, claude: claudeState, antigravity: settings.antigravityEnabled ? antigravityMenuState : nil, preferences: preferences),
             preferences: preferences
         )
     }
@@ -121,13 +136,29 @@ final class UsageMonitor {
         return claudeCode.snapshot.map { now.timeIntervalSince($0.fetchedAt) >= interval } ?? true
     }
     func start() { refresh(manual: true) }
+    // Appearance and cadence changes are safe during a read and don't restart providers.
+    func savePreferences(menuBar: MenuBarPreferences, minutes: Int) throws {
+        var next = settings
+        next.menuBar = menuBar.clamped()
+        next.refreshMinutes = minutes
+        try store.save(next)
+        settings = next
+        schedule()
+        onChange?()
+    }
     func apply(_ newSettings: Settings) throws {
         guard !isBusy else {
             throw ClientFailure.configuration("Wait for the current refresh, sign-in, or reset confirmation to finish before saving.")
         }
         try store.save(newSettings)
+        if !newSettings.antigravityEnabled {
+            antigravity = nil
+            antigravityError = nil
+            lastAntigravityAttempt = nil
+            antigravityFailures = 0
+        }
         settings = newSettings; generation += 1
-        states = Dictionary(uniqueKeysWithValues: settings.accounts.map { ($0.slot, State()) })
+        states = Dictionary(uniqueKeysWithValues: settings.monitoredAccounts.map { ($0.slot, State()) })
         commandCode = CommandCodeState()
         claudeCode = ClaudeCodeState()
         refresh(manual: true)
@@ -135,20 +166,22 @@ final class UsageMonitor {
     func refreshIfStale() {
         let now = Date()
         if states.values.contains(where: { $0.snapshot.map { now.timeIntervalSince($0.fetchedAt) >= interval } ?? true })
-            || commandCodeDue(now: now) || claudeCodeDue(now: now) {
+            || commandCodeDue(now: now) || claudeCodeDue(now: now)
+            || (settings.antigravityEnabled && nextAntigravityAttempt <= now) {
             refresh(manual: false)
         }
     }
-    func refresh(manual: Bool) {
+    func refresh(manual: Bool, forceAntigravity: Bool = false) {
         guard !isBusy, !sleeping, online else { schedule(); return }
         do { try settings.validate() } catch {
-            for account in settings.accounts { states[account.slot]?.error = error.localizedDescription }
+            for account in settings.monitoredAccounts { states[account.slot]?.error = error.localizedDescription }
             if settings.commandCode.enabled { commandCode.error = error.localizedDescription }
             if settings.claudeCode.enabled { claudeCode.error = error.localizedDescription }
+            if settings.antigravityEnabled { antigravityError = error.localizedDescription }
             timer?.invalidate(); onChange?(); return
         }
         let now = Date()
-        let accounts = settings.accounts.filter { account in
+        let accounts = settings.monitoredAccounts.filter { account in
             let state = states[account.slot]!
             guard !state.loginInProgress else { return false }
             if manual { return true }
@@ -157,7 +190,8 @@ final class UsageMonitor {
         }
         let shouldRefreshCommandCode = settings.commandCode.enabled && (manual || commandCodeDue(now: now))
         let shouldRefreshClaudeCode = settings.claudeCode.enabled && (manual || claudeCodeDue(now: now))
-        guard !accounts.isEmpty || shouldRefreshCommandCode || shouldRefreshClaudeCode else { schedule(); return }
+        let refreshAgy = settings.antigravityEnabled && (forceAntigravity || nextAntigravityAttempt <= now)
+        guard !accounts.isEmpty || shouldRefreshCommandCode || shouldRefreshClaudeCode || refreshAgy else { schedule(); return }
         inFlight = true; timer?.invalidate(); onChange?()
         let executable = settings.codexPath, version = generation
         Task {
@@ -185,6 +219,17 @@ final class UsageMonitor {
             }
             if shouldRefreshCommandCode, version == generation { await refreshCommandCode(version: version) }
             if shouldRefreshClaudeCode, version == generation { await refreshClaudeCode(version: version) }
+            if refreshAgy, version == generation {
+                do {
+                    antigravity = try await Task.detached(priority: .utility) { try AntigravityClient.read() }.value
+                    antigravityError = nil
+                    antigravityFailures = 0
+                } catch {
+                    antigravityError = error.localizedDescription
+                    antigravityFailures += 1
+                }
+                lastAntigravityAttempt = Date()
+            }
             inFlight = false; schedule(); onChange?()
         }
     }
@@ -259,7 +304,7 @@ final class UsageMonitor {
         onChange?()
     }
     private func verifyIsolation() {
-        let snapshots = settings.accounts.compactMap { account in
+        let snapshots = settings.monitoredAccounts.compactMap { account in
             states[account.slot]?.snapshot.map { (slot: account.slot, snapshot: $0) }
         }
         for (slot, message) in AccountIsolation.duplicateSlots(snapshots) {
@@ -270,7 +315,7 @@ final class UsageMonitor {
     }
     func login(slot: String) {
         guard !isBusy,
-              let account = settings.accounts.first(where: { $0.slot == slot }) else { return }
+              let account = settings.monitoredAccounts.first(where: { $0.slot == slot }) else { return }
         do { try settings.validate() } catch { states[slot]?.error = error.localizedDescription; onChange?(); return }
         states[slot]?.loginInProgress = true; onChange?()
         timer?.invalidate()
@@ -303,7 +348,7 @@ final class UsageMonitor {
             throw ResetFailure.notSubmitted("Wait for the current operation to finish and check your connection.")
         }
         try settings.validate()
-        guard let account = settings.accounts.first(where: { $0.slot == slot }),
+        guard let account = settings.monitoredAccounts.first(where: { $0.slot == slot }),
               let state = states[slot], state.error == nil, let snapshot = state.snapshot else {
             throw ResetFailure.notSubmitted("Refresh and verify this account first.")
         }
@@ -364,7 +409,7 @@ final class UsageMonitor {
     private func schedule() {
         timer?.invalidate(); timer = nil
         guard online, !sleeping, !isBusy else { return }
-        var allDates = settings.accounts.map { account -> Date in
+        var allDates = settings.monitoredAccounts.map { account -> Date in
             let state = states[account.slot]!
             if state.error != nil { return state.retry.nextAttempt ?? .distantFuture }
             return state.snapshot?.fetchedAt.addingTimeInterval(interval) ?? Date().addingTimeInterval(interval)
@@ -387,6 +432,7 @@ final class UsageMonitor {
                 allDates.append(claudeCode.snapshot?.fetchedAt.addingTimeInterval(interval) ?? Date())
             }
         }
+        if settings.antigravityEnabled { allDates.append(nextAntigravityAttempt) }
         guard let date = allDates.min(), date != .distantFuture else { return }
         let timer = Timer(timeInterval: max(1, date.timeIntervalSinceNow), repeats: false) { [weak self] _ in
             Task { @MainActor in self?.refresh(manual: false) }

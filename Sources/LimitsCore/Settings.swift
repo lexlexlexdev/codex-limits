@@ -107,10 +107,20 @@ public struct ClaudeCodeConfiguration: Codable, Equatable, Sendable {
 
 public struct Settings: Codable, Sendable {
     public var accounts: [AccountConfiguration]
+    public var codexEnabled = true
+    public var monitoredAccounts: [AccountConfiguration] { codexEnabled ? accounts : [] }
+    public var displayIDs: [String] {
+        var ids = monitoredAccounts.map(\.slot)
+        if commandCode.enabled { ids.append("command") }
+        if claudeCode.enabled { ids.append("claude") }
+        if antigravityEnabled { ids.append("agy") }
+        return menuBar.ordered(ids)
+    }
     public var codexPath: String
     public var refreshMinutes: Int
     public var commandCode: CommandCodeConfiguration
     public var claudeCode: ClaudeCodeConfiguration
+    public var antigravityEnabled = false
     public var menuBar: MenuBarPreferences
     public init(root: URL, codexPath: String) {
         if codexPath.isEmpty && (CommandCodeConfiguration.defaultAuthExists() || ClaudeCodeConfiguration.defaultAvailable()) {
@@ -124,16 +134,18 @@ public struct Settings: Codable, Sendable {
         claudeCode = ClaudeCodeConfiguration(enabled: ClaudeCodeConfiguration.defaultAvailable())
         menuBar = MenuBarPreferences()
     }
-    enum CodingKeys: String, CodingKey { case accounts, codexPath, refreshMinutes, commandCode, claudeCode, menuBar }
+    enum CodingKeys: String, CodingKey { case accounts, codexEnabled, codexPath, refreshMinutes, commandCode, claudeCode, antigravityEnabled, menuBar }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         accounts = try values.decode([AccountConfiguration].self, forKey: .accounts)
+        codexEnabled = try values.decodeIfPresent(Bool.self, forKey: .codexEnabled) ?? !accounts.isEmpty
         codexPath = try values.decode(String.self, forKey: .codexPath)
         refreshMinutes = try values.decode(Int.self, forKey: .refreshMinutes)
         commandCode = try values.decodeIfPresent(CommandCodeConfiguration.self, forKey: .commandCode)
             ?? CommandCodeConfiguration(enabled: CommandCodeConfiguration.defaultAuthExists())
         claudeCode = try values.decodeIfPresent(ClaudeCodeConfiguration.self, forKey: .claudeCode)
             ?? ClaudeCodeConfiguration(enabled: ClaudeCodeConfiguration.defaultAvailable())
+        antigravityEnabled = try values.decodeIfPresent(Bool.self, forKey: .antigravityEnabled) ?? false
         menuBar = (try values.decodeIfPresent(MenuBarPreferences.self, forKey: .menuBar) ?? MenuBarPreferences()).clamped()
     }
     public func validate() throws {
@@ -144,7 +156,7 @@ public struct Settings: Codable, Sendable {
             guard !account.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ClientFailure.configuration("Account names cannot be empty.") }
         }
         guard (1...60).contains(refreshMinutes) else { throw ClientFailure.configuration("Refresh interval must be 1–60 minutes.") }
-        if !accounts.isEmpty {
+        if !monitoredAccounts.isEmpty {
             guard codexPath.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: codexPath) else {
                 throw ClientFailure.configuration("Select an executable Codex CLI binary.")
             }
@@ -164,7 +176,7 @@ public struct Settings: Codable, Sendable {
         guard Set(menuBar.accountLabels.keys).isSubset(of: slots) else {
             throw ClientFailure.configuration("Menu bar labels refer to accounts that are no longer configured.")
         }
-        let labels = menuBar.accountLabels.values + [menuBar.commandCodeLabel, menuBar.claudeCodeLabel]
+        let labels = menuBar.accountLabels.values + [menuBar.commandCodeLabel, menuBar.claudeCodeLabel, menuBar.antigravityLabel]
         guard labels.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).count <= 12 }) else {
             throw ClientFailure.configuration("Menu bar labels must be 12 characters or fewer.")
         }
@@ -196,7 +208,11 @@ public final class SettingsStore {
     public func load(defaultCodex: String) throws -> Settings {
         let file = root.appendingPathComponent("settings.json")
         guard FileManager.default.fileExists(atPath: file.path) else { return Settings(root: root, codexPath: defaultCodex) }
-        return try JSONDecoder().decode(Settings.self, from: Data(contentsOf: file))
+        var loaded = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: file))
+        if !FileManager.default.isExecutableFile(atPath: loaded.codexPath), !defaultCodex.isEmpty {
+            loaded.codexPath = defaultCodex
+        }
+        return loaded
     }
     public func save(_ settings: Settings) throws {
         try settings.validate()

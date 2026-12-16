@@ -27,6 +27,59 @@ enum UI {
         box.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return box
     }
+    static func providerHeader(_ name: String, badge: String?, status: String, stale: Bool, plan: String? = nil) -> NSStackView {
+        var views: [NSView] = []
+        if let badge, badge.caseInsensitiveCompare(name) != .orderedSame {
+            views.append(label(badge, size: 13, weight: .bold, color: .controlAccentColor))
+        }
+        views.append(label(name, size: 13, weight: .semibold))
+        views.append(spacer())
+        if let plan, !plan.isEmpty { views.append(label(plan, size: 10, color: .secondaryLabelColor)) }
+        let state = label(status, size: 10, color: stale ? .systemOrange : .secondaryLabelColor)
+        state.setContentCompressionResistancePriority(.required, for: .horizontal)
+        views.append(state)
+        let header = stack(views, vertical: false)
+        header.widthAnchor.constraint(equalToConstant: 312).isActive = true
+        return header
+    }
+
+    enum Window {
+        case fiveHour, weekly, other(String)
+
+        var title: String {
+            switch self {
+            case .fiveHour: return "5-hour"
+            case .weekly: return "Weekly"
+            case .other(let title): return title
+            }
+        }
+    }
+
+    static func quota(_ window: Window, remaining: Int?, reset: Date? = nil) -> NSStackView {
+        let titleWidth: CGFloat = 82
+        let title = label(window.title, size: 11)
+        title.widthAnchor.constraint(equalToConstant: titleWidth).isActive = true
+        let number = label(MenuBarEntry.percentText(remaining))
+        number.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        number.alignment = .right
+        number.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        let row = stack([title, AllowanceBar(remaining: remaining), number], vertical: false)
+        let result = stack([row], spacing: 3)
+        result.widthAnchor.constraint(equalToConstant: 312).isActive = true
+        if let reset {
+            let text: String
+            if reset <= Date() { text = "Awaiting updated quota" }
+            else if case .fiveHour = window { text = "Resets in \(DisplayTime.relative(until: reset))" }
+            else { text = "Resets \(DisplayTime.absolute(reset))" }
+            let note = label(text, size: 10, color: .secondaryLabelColor)
+            note.toolTip = "\(DisplayTime.absolute(reset)) (\(TimeZone.current.abbreviation() ?? "local time"))"
+            let indent = spacer()
+            indent.widthAnchor.constraint(equalToConstant: titleWidth).isActive = true
+            result.addArrangedSubview(stack([indent, note], vertical: false))
+        }
+        return result
+    }
+
     static func button(_ title: String, target: AnyObject, action: Selector) -> NSButton {
         let button = NSButton(title: title, target: target, action: action)
         button.bezelStyle = .inline
@@ -58,15 +111,17 @@ final class MenuBarPreviewView: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ dirtyRect: NSRect) {
         let strip = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
-        NSColor.quaternaryLabelColor.withAlphaComponent(0.35).setFill()
+        NSColor.controlBackgroundColor.setFill()
         strip.fill()
+        NSColor.separatorColor.setStroke()
+        strip.stroke()
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
             .foregroundColor: NSColor.labelColor
         ]
         let text = title as NSString
         let size = text.size(withAttributes: attributes)
-        let clip = NSRect(x: 10, y: (bounds.height - size.height) / 2, width: max(0, bounds.width - 20), height: size.height)
+        let clip = NSRect(x: max(10, floor((bounds.width - size.width) / 2)), y: (bounds.height - size.height) / 2, width: max(0, bounds.width - 20), height: size.height)
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: clip).addClip()
         text.draw(at: NSPoint(x: clip.minX, y: clip.minY), withAttributes: attributes)
@@ -81,13 +136,13 @@ final class AllowanceBar: NSView {
         self.remaining = remaining
         super.init(frame: .zero)
         heightAnchor.constraint(equalToConstant: 6).isActive = true
-        widthAnchor.constraint(equalToConstant: 156).isActive = true
+        widthAnchor.constraint(equalToConstant: 168).isActive = true
         setAccessibilityElement(true)
         setAccessibilityLabel(remaining.map { "\($0) percent remaining" } ?? "Allowance unavailable")
     }
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.quaternaryLabelColor.setFill()
+        NSColor.secondaryLabelColor.withAlphaComponent(0.18).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
         guard let remaining, remaining > 0 else { return }
         (remaining < 10 ? NSColor.systemRed : remaining < 25 ? .systemOrange : .controlAccentColor).setFill()
@@ -118,39 +173,14 @@ final class AccountView: NSStackView {
         widthAnchor.constraint(equalToConstant: 312).isActive = true
         let stale = state.error != nil
         let status = state.resetInProgress ? "Reset pending…" : state.loginInProgress ? "Signing in…" : stale ? "Needs attention" : state.snapshot != nil ? "Connected" : "Not connected"
-        let badge = UI.label(label ?? configuration.slot, size: 13, weight: .bold, color: .controlAccentColor)
-        if let label, label != configuration.slot {
-            badge.toolTip = "Account \(configuration.slot)"
-        }
-        addArrangedSubview(UI.stack([
-            badge,
-            UI.label(configuration.name, size: 13, weight: .semibold), UI.spacer(),
-            UI.label(status, size: 10, color: stale ? .systemOrange : .secondaryLabelColor)
-        ], vertical: false))
+        addArrangedSubview(UI.providerHeader(configuration.name, badge: label ?? configuration.slot, status: status, stale: stale))
         let usage = state.snapshot?.usage
         if let snapshot = state.snapshot {
             addArrangedSubview(UI.label(snapshot.email, size: 10, color: .secondaryLabelColor))
         }
-        for (title, window) in [("5-hour", usage?.codex?.fiveHour), ("Weekly", usage?.codex?.weekly)] {
-            let titleView = UI.label(title, size: 11)
-            titleView.widthAnchor.constraint(equalToConstant: 48).isActive = true
-            let number = UI.label(window.map { "\($0.remaining)%" } ?? "—", size: 12, weight: .medium)
-            number.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            let row = UI.stack([titleView, AllowanceBar(remaining: window?.remaining), UI.spacer(), number], vertical: false)
-            row.widthAnchor.constraint(equalToConstant: 312).isActive = true
-            addArrangedSubview(row)
-            if let date = window?.resetDate {
-                let text: String
-                if date <= Date() { text = "\(title) window ended · awaiting server update" }
-                else if title == "5-hour" { text = "5h resets in \(DisplayTime.relative(until: date))" }
-                else { text = "Weekly resets \(DisplayTime.absolute(date))" }
-                let label = UI.label(text, size: 10, color: .secondaryLabelColor)
-                label.toolTip = "Server reset: \(DisplayTime.absolute(date)) (\(TimeZone.current.abbreviation() ?? "local time"))"
-                addArrangedSubview(label)
-            } else {
-                addArrangedSubview(UI.label("\(title) window / reset time unavailable", size: 10, color: .secondaryLabelColor))
-            }
-        }
+        let limits = usage?.codex
+        addArrangedSubview(UI.quota(.fiveHour, remaining: limits?.fiveHour?.remaining, reset: limits?.fiveHour?.resetDate))
+        addArrangedSubview(UI.quota(.weekly, remaining: limits?.weekly?.remaining, reset: limits?.weekly?.resetDate))
         if let error = state.error {
             let label = UI.label(error + (state.snapshot == nil ? "" : " Last successful data shown."), size: 10, color: .systemOrange)
             label.preferredMaxLayoutWidth = 312
@@ -168,7 +198,10 @@ final class AccountView: NSStackView {
             let toggle = UI.button("\(expanded ? "▾" : "▸") Available resets · \(resets.availableCount)", target: toggleTarget, action: toggleAction)
             toggle.identifier = NSUserInterfaceItemIdentifier(configuration.slot)
             toggle.setAccessibilityLabel("Available banked resets, \(resets.availableCount), \(expanded ? "expanded" : "collapsed")")
-            addArrangedSubview(toggle)
+            toggle.isBordered = false
+            toggle.alignment = .left
+            toggle.contentTintColor = .secondaryLabelColor
+            addArrangedSubview(UI.stack([toggle, UI.spacer()], vertical: false))
             if expanded {
                 if let rows = resets.sortedAvailable {
                     for reset in rows {
@@ -206,7 +239,7 @@ final class AccountView: NSStackView {
 
 @MainActor
 final class CommandCodeView: NSStackView {
-    init(configuration: CommandCodeConfiguration, state: UsageMonitor.CommandCodeState, label: String = "Command Code", target: AnyObject, openAction: Selector) {
+    init(configuration: CommandCodeConfiguration, state: UsageMonitor.CommandCodeState, label: String = "Command Code") {
         super.init(frame: .zero)
         orientation = .vertical; alignment = .leading; spacing = 8
         widthAnchor.constraint(equalToConstant: 312).isActive = true
@@ -219,20 +252,17 @@ final class CommandCodeView: NSStackView {
         else if notConnected { status = "Not connected" }
         else { status = "Checking…" }
         let snapshot = state.snapshot
-        let header = UI.stack([UI.label(label, size: 13, weight: .semibold), UI.spacer()], vertical: false)
-        if let plan = snapshot?.planName, !plan.isEmpty {
-            header.addArrangedSubview(UI.label(plan, size: 10, color: .secondaryLabelColor))
-        }
-        header.addArrangedSubview(UI.label(status, size: 10, color: stale ? .systemOrange : .secondaryLabelColor))
-        addArrangedSubview(header)
+        addArrangedSubview(UI.providerHeader("Command Code", badge: label, status: status, stale: stale, plan: snapshot?.planName))
         if let snapshot {
             let identity = [snapshot.userName, snapshot.orgLogin.map { "@\($0)" }].compactMap { $0 }.joined(separator: " · ")
             addArrangedSubview(UI.label(identity, size: 10, color: .secondaryLabelColor))
             if let limits = snapshot.windowLimits, limits.limited {
-                if limits.fiveHour != nil { addWindow("5-hour", percent: limits.fiveHour?.remaining) }
-                if let window = limits.fiveHour { addReset("5h", window) }
-                if limits.weekly != nil { addWindow("Weekly", percent: limits.weekly?.remaining) }
-                if let window = limits.weekly { addReset("Weekly", window) }
+                if let window = limits.fiveHour {
+                    addArrangedSubview(UI.quota(.fiveHour, remaining: window.remaining, reset: window.resetAt))
+                }
+                if let window = limits.weekly {
+                    addArrangedSubview(UI.quota(.weekly, remaining: window.remaining, reset: window.resetAt))
+                }
                 addMonthly(snapshot)
             } else {
                 addMonthly(snapshot)
@@ -266,46 +296,19 @@ final class CommandCodeView: NSStackView {
             label.preferredMaxLayoutWidth = 312
             addArrangedSubview(label)
         }
-        let link = UI.button("Command Code ↗", target: target, action: openAction)
-        link.setAccessibilityLabel("Open Command Code usage")
-        addArrangedSubview(UI.stack([UI.spacer(), link], vertical: false))
         setAccessibilityLabel("Command Code, \(status)")
         for child in arrangedSubviews { child.widthAnchor.constraint(equalTo: widthAnchor).isActive = true }
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func addWindow(_ title: String, percent: Int?) {
-        let titleView = UI.label(title, size: 11)
-        titleView.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        let number = UI.label(percent.map { "\($0)%" } ?? "—", size: 12, weight: .medium)
-        number.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        let row = UI.stack([titleView, AllowanceBar(remaining: percent), UI.spacer(), number], vertical: false)
-        row.widthAnchor.constraint(equalToConstant: 312).isActive = true
-        addArrangedSubview(row)
-    }
-
     private func addMonthly(_ snapshot: CommandCodeSnapshot) {
-        addWindow("Monthly", percent: snapshot.monthlyRemainingPercent)
+        addArrangedSubview(UI.quota(.other("Monthly"), remaining: snapshot.monthlyRemainingPercent))
         if let end = snapshot.currentPeriodEnd {
             let days = snapshot.daysUntilRenewal()
             let renewal = days == 0 ? "Renews today" : "Renews in \(days ?? 0)d"
             addDetail("\(renewal) · \(DisplayTime.absolute(end))")
         } else {
             addDetail("Renewal date unavailable")
-        }
-    }
-
-    private func addReset(_ title: String, _ window: CommandCodeWindow) {
-        guard let date = window.resetAt else {
-            addDetail("\(title) reset time unavailable")
-            return
-        }
-        if date <= Date() {
-            addDetail("\(title) window ended · awaiting server update")
-        } else if title == "5h" {
-            addDetail("5h resets in \(DisplayTime.relative(until: date))")
-        } else {
-            addDetail("Weekly resets \(DisplayTime.absolute(date))")
         }
     }
 
@@ -322,7 +325,7 @@ final class CommandCodeView: NSStackView {
 
 @MainActor
 final class ClaudeCodeView: NSStackView {
-    init(configuration: ClaudeCodeConfiguration, state: UsageMonitor.ClaudeCodeState, label: String = "Claude Code", target: AnyObject, openAction: Selector) {
+    init(configuration: ClaudeCodeConfiguration, state: UsageMonitor.ClaudeCodeState, label: String = "Claude Code") {
         super.init(frame: .zero)
         orientation = .vertical; alignment = .leading; spacing = 8
         widthAnchor.constraint(equalToConstant: 312).isActive = true
@@ -335,39 +338,18 @@ final class ClaudeCodeView: NSStackView {
         else if notConnected { status = "Not connected" }
         else { status = "Checking…" }
         let snapshot = state.snapshot
-        let header = UI.stack([UI.label(label, size: 13, weight: .semibold), UI.spacer()], vertical: false)
-        if let plan = snapshot?.planName {
-            header.addArrangedSubview(UI.label(plan, size: 10, color: .secondaryLabelColor))
-        }
-        header.addArrangedSubview(UI.label(status, size: 10, color: stale ? .systemOrange : .secondaryLabelColor))
-        addArrangedSubview(header)
+        addArrangedSubview(UI.providerHeader("Claude Code", badge: label, status: status, stale: stale, plan: snapshot?.planName))
         if let snapshot {
-            let windows: [(String, ClaudeWindow)] = [
-                ("5-hour", snapshot.fiveHour), ("Weekly", snapshot.weekly),
-                ("Weekly Opus", snapshot.weeklyOpus), ("Weekly Sonnet", snapshot.weeklySonnet)
-            ].compactMap { title, window in window.map { (title, $0) } }
-            if windows.isEmpty {
+            let windows: [(UI.Window, ClaudeWindow?)] = [
+                (.fiveHour, snapshot.fiveHour), (.weekly, snapshot.weekly),
+                (.other("Weekly Opus"), snapshot.weeklyOpus), (.other("Weekly Sonnet"), snapshot.weeklySonnet)
+            ]
+            if windows.allSatisfy({ $0.1 == nil }) {
                 addDetail("No 5-hour or weekly windows reported for this plan")
             }
-            for (title, window) in windows {
-                let titleView = UI.label(title, size: 11)
-                titleView.widthAnchor.constraint(equalToConstant: 72).isActive = true
-                let number = UI.label(window.remaining.map { "\($0)%" } ?? "—", size: 12, weight: .medium)
-                number.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-                let row = UI.stack([titleView, AllowanceBar(remaining: window.remaining), UI.spacer(), number], vertical: false)
-                row.widthAnchor.constraint(equalToConstant: 312).isActive = true
-                addArrangedSubview(row)
-                if let date = window.resetsAt {
-                    if date <= Date() {
-                        addDetail("\(title) window ended · awaiting server update")
-                    } else if title == "5-hour" {
-                        addDetail("5h resets in \(DisplayTime.relative(until: date))")
-                    } else {
-                        addDetail("\(title) resets \(DisplayTime.absolute(date))")
-                    }
-                } else {
-                    addDetail("\(title) reset time unavailable")
-                }
+            for (kind, window) in windows {
+                guard let window else { continue }
+                addArrangedSubview(UI.quota(kind, remaining: window.remaining, reset: window.resetsAt))
             }
             if let extra = snapshot.extraUsage, extra.configured {
                 let used = extra.usedCredits.map { Self.money($0) }
@@ -393,9 +375,6 @@ final class ClaudeCodeView: NSStackView {
             label.preferredMaxLayoutWidth = 312
             addArrangedSubview(label)
         }
-        let link = UI.button("Claude usage ↗", target: target, action: openAction)
-        link.setAccessibilityLabel("Open Claude account usage")
-        addArrangedSubview(UI.stack([UI.spacer(), link], vertical: false))
         setAccessibilityLabel("Claude Code, \(status)")
         for child in arrangedSubviews { child.widthAnchor.constraint(equalTo: widthAnchor).isActive = true }
     }

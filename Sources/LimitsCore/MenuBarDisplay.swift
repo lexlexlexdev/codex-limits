@@ -57,9 +57,14 @@ public struct MenuBarEntry: Equatable, Sendable {
 public struct MenuBarPreferences: Codable, Equatable, Sendable {
     public var showIcon: Bool
     public var showLabels: Bool
+    public var accountMetrics: [String: UsageMetric] = [:]
+    public var displayOrder: [String] = []
+    public var antigravityLabel = "AGY"
     public var codexMetric: UsageMetric
     public var commandCodeMetric: UsageMetric
     public var claudeMetric: UsageMetric
+    public var antigravityMetric: UsageMetric = .fiveHour
+    public var showAntigravity = true
     public var showCommandCode: Bool
     public var showClaudeCode: Bool
     public var maxCodexAccounts: Int
@@ -100,18 +105,24 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case showIcon, showLabels, codexMetric, commandCodeMetric, claudeMetric
+        case showIcon, showLabels, codexMetric, commandCodeMetric, claudeMetric, antigravityMetric, showAntigravity
         case showCommandCode, showClaudeCode, maxCodexAccounts, showOverflow, showErrorMarker, hiddenCodexSlots
+        case accountMetrics, displayOrder, antigravityLabel
         case accountLabels, commandCodeLabel, claudeCodeLabel
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        accountMetrics = try values.decodeIfPresent([String: UsageMetric].self, forKey: .accountMetrics) ?? [:]
+        displayOrder = try values.decodeIfPresent([String].self, forKey: .displayOrder) ?? []
+        antigravityLabel = try values.decodeIfPresent(String.self, forKey: .antigravityLabel) ?? "AGY"
         showIcon = try values.decodeIfPresent(Bool.self, forKey: .showIcon) ?? true
         showLabels = try values.decodeIfPresent(Bool.self, forKey: .showLabels) ?? true
         codexMetric = try values.decodeIfPresent(UsageMetric.self, forKey: .codexMetric) ?? .fiveHour
         commandCodeMetric = try values.decodeIfPresent(UsageMetric.self, forKey: .commandCodeMetric) ?? .fiveHour
         claudeMetric = try values.decodeIfPresent(UsageMetric.self, forKey: .claudeMetric) ?? .fiveHour
+        antigravityMetric = try values.decodeIfPresent(UsageMetric.self, forKey: .antigravityMetric) ?? .fiveHour
+        showAntigravity = try values.decodeIfPresent(Bool.self, forKey: .showAntigravity) ?? true
         showCommandCode = try values.decodeIfPresent(Bool.self, forKey: .showCommandCode) ?? true
         showClaudeCode = try values.decodeIfPresent(Bool.self, forKey: .showClaudeCode) ?? true
         maxCodexAccounts = try values.decodeIfPresent(Int.self, forKey: .maxCodexAccounts) ?? 3
@@ -128,9 +139,23 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
         copy.maxCodexAccounts = min(max(Self.accountRange.lowerBound, maxCodexAccounts), Self.accountRange.upperBound)
         // A blank label would render as ": 74%"; fall back to the account slot.
         copy.accountLabels = accountLabels.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.value.isEmpty }
+        copy.antigravityLabel = Self.label(antigravityLabel, fallback: "AGY")
         copy.commandCodeLabel = Self.label(commandCodeLabel, fallback: Self.defaultCommandCodeLabel)
         copy.claudeCodeLabel = Self.label(claudeCodeLabel, fallback: Self.defaultClaudeCodeLabel)
         return copy
+    }
+
+    // Codex slots are uppercase letters. Provider IDs are lowercase and never depend on editable labels.
+    public func ordered(_ ids: [String]) -> [String] {
+        var remaining = Set(ids)
+        return (displayOrder + ids).filter { remaining.remove($0) != nil }
+    }
+
+    public mutating func removeSlot(_ slot: String) {
+        displayOrder.removeAll { $0 == slot }
+        accountMetrics[slot] = nil
+        accountLabels[slot] = nil
+        hiddenCodexSlots.removeAll { $0 == slot }
     }
 
     public func accountLabel(_ slot: String) -> String {
@@ -218,29 +243,39 @@ public enum MenuBarText {
         codex: [CodexMenuBarState],
         commandCode: ProviderMenuBarState?,
         claude: ProviderMenuBarState?,
+        antigravity: ProviderMenuBarState? = nil,
         preferences: MenuBarPreferences
     ) -> [MenuBarEntry] {
         let preferences = preferences.clamped()
         let hidden = Set(preferences.hiddenCodexSlots)
-        let codexEntries = codex
-            .filter { !hidden.contains($0.slot) }
-            .map {
-                MenuBarEntry(
-                    label: preferences.accountLabel($0.slot),
-                    fiveHour: $0.state.fiveHour,
-                    weekly: $0.state.weekly,
-                    metric: preferences.codexMetric,
-                    failed: $0.state.failed,
-                    fallback: $0.state.fallback
-                )
-            }
-        var entries = truncate(codexEntries, maximum: preferences.maxCodexAccounts, showOverflow: preferences.showOverflow)
+        var items: [String: MenuBarEntry] = [:]
+        var ids: [String] = []
+        func add(_ id: String, _ label: String, _ state: ProviderMenuBarState, _ metric: UsageMetric) {
+            ids.append(id)
+            items[id] = MenuBarEntry(label: label, fiveHour: state.fiveHour, weekly: state.weekly,
+                                     metric: metric, failed: state.failed, fallback: state.fallback)
+        }
+        for account in codex where !hidden.contains(account.slot) {
+            add(account.slot, preferences.accountLabel(account.slot), account.state,
+                preferences.accountMetrics[account.slot] ?? preferences.codexMetric)
+        }
+        let slots = Set(ids)
         if preferences.showCommandCode, let commandCode {
-            entries.append(MenuBarEntry(label: preferences.commandCodeLabel, fiveHour: commandCode.fiveHour, weekly: commandCode.weekly, metric: preferences.commandCodeMetric, failed: commandCode.failed, fallback: commandCode.fallback))
+            add("command", preferences.commandCodeLabel, commandCode, preferences.commandCodeMetric)
         }
         if preferences.showClaudeCode, let claude {
-            entries.append(MenuBarEntry(label: preferences.claudeCodeLabel, fiveHour: claude.fiveHour, weekly: claude.weekly, metric: preferences.claudeMetric, failed: claude.failed, fallback: claude.fallback))
+            add("claude", preferences.claudeCodeLabel, claude, preferences.claudeMetric)
         }
-        return entries
+        if preferences.showAntigravity, let antigravity {
+            add("agy", preferences.antigravityLabel, antigravity, preferences.antigravityMetric)
+        }
+        var count = 0
+        return preferences.ordered(ids).compactMap { id in
+            guard slots.contains(id) else { return items[id] }
+            count += 1
+            if count <= preferences.maxCodexAccounts { return items[id] }
+            guard preferences.showOverflow, count == preferences.maxCodexAccounts + 1 else { return nil }
+            return MenuBarEntry(label: nil, value: "+\(slots.count - preferences.maxCodexAccounts)")
+        }
     }
 }
